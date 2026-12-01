@@ -1,57 +1,176 @@
 name: CI
+
 on:
   push:
     branches: [master]
   pull_request:
   schedule:
-    # Run every on Friday to ensure everything works as expected.
-    - cron:  '0 6 * * 5'
+    # Weekly, to catch breakage from new Ruby or Zammad releases.
+    - cron: '0 6 * * 5'
+  workflow_dispatch:
+    inputs:
+      zammad_ref:
+        description: 'One Zammad branch or tag to run the integration specs against, in place of the usual three (not a commit SHA)'
+        default: ''
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
 jobs:
   lint:
+    name: RuboCop
     runs-on: ubuntu-latest
-    container:
-      image: zammad/zammad-ci:latest
     steps:
       - uses: actions/checkout@v7
-      - name: Run lint actions
-        shell: bash
-        run: |
-          source /etc/profile.d/rvm.sh # ensure RVM is loaded
-          bundle update --bundler
-          bundle install -j $(nproc)
-          bundle exec rubocop
-  test:
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '4.0'
+          bundler-cache: true
+      - run: bundle exec rubocop --format github
+
+  types:
+    name: Steep
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '4.0'
+          bundler-cache: true
+      - run: bundle exec steep check
+      # sig/vendor is always on the load path here but never in the gem, so
+      # the published set is checked on its own as well.
+      - run: bundle exec rake rbs_published
+
+  unit:
+    name: Unit specs (Ruby ${{ matrix.ruby }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Stable releases only, from required_ruby_version up to the current
+        # stable line. There is no 3.5: that line became 4.0.
+        ruby: ['3.4', '4.0']
+    env:
+      # The unit specs do not need the type-checking toolchain, and skipping it
+      # keeps this job fast. The `types` job installs it separately.
+      BUNDLE_WITHOUT: development
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ matrix.ruby }}
+          bundler-cache: true
+      - name: Run unit specs
+        run: bundle exec rake spec:unit
+        env:
+          COVERAGE: 'true'
+
+  integration:
+    name: Integration specs (Zammad ${{ matrix.zammad }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest release line the gem is tested against, the current
+        # release, and what the next one is being built from.
+        zammad: ${{ fromJSON(inputs.zammad_ref && format('["{0}"]', inputs.zammad_ref) || '["stable-7.0", "stable", "develop"]') }}
+    # Booting Zammad costs far more runner time than the unit suite, so there
+    # is no point paying for it when the unit specs are already failing.
+    needs: unit
+    # A full Zammad boot takes many minutes; without a cap a hung boot would
+    # occupy a runner until the six hour default expires.
+    timeout-minutes: 45
     container:
       image: zammad/zammad-ci:latest
     services:
       postgresql:
-        image: postgres:17
+        image: postgres:18
         env:
           POSTGRES_USER: zammad
           POSTGRES_PASSWORD: zammad
       redis:
         image: redis:7
+    env:
+      ZAMMAD_REF: ${{ matrix.zammad }}
+      TEST_USER: admin@example.com
+      TEST_PASSWORD: test
     steps:
       - uses: actions/checkout@v7
-      - name: Set up Zammad
+
+      - name: Boot Zammad
         shell: bash
         run: |
-          git clone --depth 1 https://github.com/zammad/zammad.git
+          # No `set -u`: /etc/profile.d/rvm.sh reads unset variables and aborts
+          # under nounset.
+          set -eo pipefail
+          git clone --depth 1 --branch "$ZAMMAD_REF" https://github.com/zammad/zammad.git
           cd zammad
-          source /etc/profile.d/rvm.sh # ensure RVM is loaded
+          source /etc/profile.d/rvm.sh
+          # The image ships the Ruby of Zammad's develop branch. A release
+          # names an older one, which is built here; installing the one that
+          # is there already does nothing. The specs themselves run on the
+          # image's Ruby, in the steps below.
+          zammad_ruby="$(cat .ruby-version)"
+          # Where rvm unpacks a Ruby to build it, which the image leaves out.
+          mkdir -p "$rvm_path/src"
+          if ! rvm install "$zammad_ruby" || ! rvm use "$zammad_ruby"; then
+            echo "::error::could not provide Ruby $zammad_ruby for Zammad $ZAMMAD_REF"
+            exit 1
+          fi
           bundle config set --local frozen 'true'
           bundle config set --local path 'vendor'
-          bundle install -j $(nproc)
+          bundle install -j "$(nproc)"
           bundle exec ruby .gitlab/configure_environment.rb
           source .gitlab/environment.env
           RAILS_ENV=test bundle exec rake db:create
           cp contrib/auto_wizard_test.json auto_wizard.json
           bundle exec rake zammad:ci:test:start
-      - name: Run Ruby API integration tests
+          echo "TEST_URL=http://localhost:3000/" >> "$GITHUB_ENV"
+
+      - name: Wait for Zammad to answer
         shell: bash
         run: |
-          source /etc/profile.d/rvm.sh # ensure RVM is loaded
-          bundle update --bundler
-          bundle install -j $(nproc)
-          bundle exec rspec
+          probe="${TEST_URL%/}/api/v1/getting_started"
+          for attempt in $(seq 1 60); do
+            if curl -sSf --max-time 5 "$probe" >/dev/null 2>&1; then
+              echo "Zammad answered at $TEST_URL after ${attempt} attempt(s)"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::Zammad never answered at $probe"
+          exit 1
+
+      - name: Install the gem's dependencies
+        shell: bash
+        run: |
+          source /etc/profile.d/rvm.sh
+          bundle install -j "$(nproc)"
+
+      - name: Run the integration specs
+        shell: bash
+        run: |
+          source /etc/profile.d/rvm.sh
+          bundle exec rake spec:integration
+
+      - name: Collect Zammad logs on failure
+        if: failure()
+        shell: bash
+        run: |
+          echo '--- zammad/log ---'
+          tail -n 200 zammad/log/*.log 2>/dev/null || echo 'no logs found'
+
+      - name: Upload Zammad logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: zammad-logs-${{ matrix.zammad }}
+          path: zammad/log/
+          if-no-files-found: ignore
+          retention-days: 7
