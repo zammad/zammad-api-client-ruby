@@ -1,0 +1,61 @@
+module ZammadAPI
+  class Error < StandardError
+  end
+
+  class ConfigurationError < Error
+  end
+
+  class UnknownResourceError < Error
+  end
+
+  class TransportError < Error
+  end
+
+  class ConnectionError < TransportError
+  end
+
+  class TimeoutError < TransportError
+  end
+
+  class ParseError < Error
+  end
+
+  class PaginationError < Error
+  end
+
+  class ResponseError < Error
+    STATUS_ERRORS: Hash[Integer, singleton(ResponseError)]
+
+    attr_reader response: Response?
+
+    def self.build: (Response response, String request) -> ResponseError
+
+    def initialize: (String message, ?response: Response?) -> void
+    def status: () -> Integer?
+    def body: () -> untyped
+    def headers: () -> Hash[String, String]
+    def server_message: () -> String?
+  end
+
+  class ClientError < ResponseError
+  end
+
+  class ServerError < ResponseError
+  end
+
+  class AuthenticationError < ClientError
+  end
+
+  class AuthorizationError < ClientError
+  end
+
+  class NotFoundError < ClientError
+  end
+
+  class ValidationError < ClientError
+  end
+
+  class RateLimitError < ClientError
+    def retry_after: () -> Integer?
+  end
+end
