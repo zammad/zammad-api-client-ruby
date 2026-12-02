@@ -1,6 +1,6 @@
 # Changelog
 
-## [2.0.0.alpha1] - 2026-11-17
+## [2.0.0.alpha1] - 2026-12-02
 
 The first prerelease of 2.0, a breaking release that modernises the whole gem. See
 [UPGRADING.md][upgrading] for the complete before/after guide.
