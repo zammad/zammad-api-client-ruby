@@ -13,8 +13,8 @@ group :development, :test do
   gem 'rubocop-performance', require: false
   gem 'rubocop-rake', require: false
   gem 'rubocop-rspec', require: false
-  gem 'simplecov', '~> 1.3', require: false
-  gem 'webmock', '~> 5.1'
+  gem 'simplecov', '~> 1.4', require: false
+  gem 'webmock', '~> 6.0'
 end
 
 group :development do
